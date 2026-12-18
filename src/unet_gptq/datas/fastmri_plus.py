@@ -41,6 +41,9 @@ def load_fastmri_plus_annotations(
         if missing:
             raise ValueError(f"Missing FastMRI+ columns: {sorted(missing)}")
         for row in reader:
+            # Study-level findings in brain.csv have no spatial coordinates.
+            if row.get("study_level", "").strip().lower() == "yes":
+                continue
             file_id = Path(row["file"].strip()).stem
             slice_index = int(row["slice"])
             result[(file_id, slice_index)].append(
