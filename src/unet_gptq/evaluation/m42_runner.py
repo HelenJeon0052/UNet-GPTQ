@@ -141,6 +141,14 @@ def run(args):
     arms = m42.verify_plan(plan).copy()
     if args.legacy:
         arms["B1"] = plan["legacy_B1"]
+    reconstruct(args, hashes, arms, cases)
+    if args.execute:
+        score(args, cases, arms)
+
+
+@torch.inference_mode()
+def reconstruct(args, hashes, arms, cases):
+    """Use an already verified set of schedules and preserve per-policy replay proofs."""
     volumes = [v for v in load(args.manifest)["volumes"] if v["split"] == "val"]
     net, alpha, step, kind = m2.load_fp(args.fp, args.manifest, 24, "cpu")
     check((step,kind) == (100000,"model"), "wrong source model")
@@ -223,7 +231,6 @@ def run(args):
                                                 **{k:digest(v) for k,v in images.items()}))+"\n")
                     proof.flush()
                 print(f"Verified {n}/{len(cases)} slices with replay.", flush=True)
-    score(args, cases, arms)
 
 
 if __name__ == "__main__":

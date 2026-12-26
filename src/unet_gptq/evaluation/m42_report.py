@@ -28,7 +28,7 @@ def digest(x):
     return hashlib.sha256(x.tobytes()).hexdigest()
 
 
-def audit(prepared, run, *, partial=False):
+def audit(prepared, run, *, partial=False, sigma_arms=None):
     inputs = load(run/"inputs.json")
     check(inputs == load(prepared/"inputs.json") and inputs["cases"] == sha(prepared/"cases.json")
           and inputs["policies"] == sha(prepared/"m42-plan/policies.json"), "wrong run inputs")
@@ -36,6 +36,9 @@ def audit(prepared, run, *, partial=False):
     arms = m42.verify_plan(plan).copy()
     if "B1" in load(run/"arms.json"):
         arms["B1"] = plan["legacy_B1"]
+    if sigma_arms is not None:
+        check(arms.keys().isdisjoint(sigma_arms), "sigma would replace an existing arm")
+        arms.update(sigma_arms)
     check(load(run/"arms.json") == arms, "different schedules")
     cases = load(prepared/"cases.json")
     output = defaultdict(dict)
