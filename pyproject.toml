@@ -1,20 +1,21 @@
 [build-system]
-requires = ["setuptools>=68", "wheel"]
+requires = ["setuptools>=77.0.3", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "unet-gptq-data"
 version = "0.1.0"
 description = "Reconstruction Solution fastMRI brain preprocessing for U-Net diffusion and GPTQ experiments"
-readme = 'README.md'
+readme = "README.md"
+license = "LicenseRef-Proprietary"
 requires-python = ">=3.10"
 dependencies = [
   "h5py>=3.8",
   "numpy>=1.24",
+  "PyYAML>=6",
+  "scipy",
   "torch>=2.1",
 ]
-authors = [
-    { name = 'JiinJeon', email = 'jeon.isavelle@gmail.com'},]
 
 [project.optional-dependencies]
 test = ["pytest>=7.4"]
@@ -22,6 +23,9 @@ test = ["pytest>=7.4"]
 [tool.setuptools.packages.find]
 where = ["src"]
 include = ['unet_gptq*']
+
+[tool.setuptools.package-data]
+"unet_gptq.evaluation" = ["preview.csv"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

@@ -1,112 +1,141 @@
 # U-Net-GPTQ
 
-This project measures how 4-bit GPTQ weight quantization changes brain FLAIR MRI reconstruction quality, agreement with measured k-space, and time per slice. The main study uses a two-channel U-Net trained on brain FLAIR and evaluates it with real multi-coil k-space.
+**English** · [한국어](README.ko.md) · [Latest public report (Korean)](reports/UNet-GPTQ-model-experiment-report-261230-public.md)
 
-## Brain FLAIR results · 30 November 2026
+How much precision can a diffusion U-Net give up while preserving brain MRI reconstruction quality? This project studies 4-bit GPTQ weights, per-call activation precision, and integer execution on undersampled multi-coil brain FLAIR MRI. It measures image quality, agreement with measured k-space, reconstruction time, and GPU memory.
 
-The primary FP checkpoint, `selected_fp.pt`, contains the **100,000-step model weights** from `latest_step_100000.pt`. The EMA from the same step had lower validation noise-prediction MSE (0.026164 versus 0.026317), but the model weights had lower magnitude and complex NMSE on all five slices in the 50-call DDIM comparison. Each FP file was verified by SHA-256 against its own W4 manifest. [Experiment report (Korean)](reports/UNet-GPTQ-model-experiment-report-261130.md)
+**Results through 2026-12-30.** On 33 held-out exams, GPTQ W4 increased mean magnitude NMSE by **1.50%** relative to the floating-point model. In a separate validation study, none of the four integer policies met all six quality and memory requirements. The independent evaluation therefore covered the weight comparison only.
 
-### Reconstruction quality
+## Reconstruction protocol
 
-Each volume contributed slice index 8. One volume was used for setup and the table averages the remaining **four validation slices**. Each FP/W4 pair used the same 4× mask, measured multi-coil data, and saved noise arrays (seed 1). The coarse/refine sampler used the 1,000-timestep training schedule, 100 coarse calls and 20 refine calls, with SENSE DC step size 0.8. Refinement started directly from the final coarse state after DC. W4 weights were dequantized for this FP32 quality comparison. [Sampler and reproduction guide](docs/brain-coarse-refine.md)
+A two-channel U-Net predicts noise from the real and imaginary components of a complex slice. Each reconstruction runs 100 coarse calls followed by 20 refinement calls. Data consistency (DC) uses the measured k-space after each reverse step.
 
-| Final reconstruction | Magnitude NMSE ↓ | Complex NMSE ↓ | Measured k-space relative residual ↓ |
-|---|---:|---:|---:|
-| Zero-filled baseline | 0.038707 | 0.051214 | 0.158935 |
-| Model FP | 0.029625 | 0.050533 | 0.144992 |
-| Model W4 | 0.029965 | 0.051037 | 0.144953 |
-| EMA FP | 0.030707 | 0.052605 | 0.144749 |
-| EMA W4 | 0.030674 | 0.052454 | 0.144782 |
+| Setting | Study protocol |
+| --- | --- |
+| Input | Multi-coil brain FLAIR, 4× Cartesian undersampling, 24 central calibration lines |
+| FP baseline | Standard model weights at 100,000 training steps |
+| GPTQ W4 | Symmetric 4-bit weights, group size 64, 39 convolutional and 16 linear layers |
+| Calibration | Three training exams, one slice per exam |
+| Paired comparison | Same observation, mask, noise, sampling schedule, and SENSE step size of 0.8 |
+| Evaluation | Final output after DC, equal exam weights, 10,000 paired bootstrap resamples by exam |
 
-Each W4 artifact was calibrated on three training slices using its own FP model. Both quantized the same 39 convolution and 16 linear weights, including the time embedding, residual-block time projections, and output convolution. The mean W4 minus FP change in magnitude NMSE was +0.000340 for the model weights and −0.000033 for the EMA weights. [Calibration and W4 generation](benchmarks/README.md)
+Each path feeds its own output into the next call. The quality comparison uses a fully sampled reference. Zero filling (ZF) provides a baseline by setting unmeasured k-space entries to zero.
 
-### Whole-slice runtime and GEMM timing
+## Independent evaluation
 
-On an RTX 5050 Laptop GPU, both execution paths used BF16 activations. One cached each W4 weight as BF16 for convolution or linear operations. The other prepacked the same W4 weights and used the packed INT4 kernel in all 55 layers. Time per slice includes all 120 U-Net calls, FFT and SENSE DC. It excludes one-time weight packing. Each entry averages four per-slice medians after warmup, with three timed reconstructions per slice.
+The frozen comparison used one prespecified slice per exam. Both models ran in FP32. The W4 path dequantized its weights and applied no additional activation quantization. All 33 pairs passed the replay checks.
 
-| W4 source | Cached BF16 (s/slice) | Packed INT4 (s/slice) | Packed / BF16 | Relative L2 between final images |
-|---|---:|---:|---:|---:|
-| Model | 6.79 | 20.91 | 3.08× | 0.337% |
-| EMA | 6.67 | 20.69 | 3.10× | 0.546% |
+| Global metric | ZF | FP | GPTQ W4 | W4 − FP [95% CI] |
+| --- | ---: | ---: | ---: | ---: |
+| Magnitude NMSE ↓ | 0.04002348 | 0.03833221 | 0.03890826 | +0.00057605 [+0.00041960, +0.00076312] |
+| SSIM ↑ | 0.76392641 | 0.72843173 | 0.72583974 | −0.00259199 [−0.00278098, −0.00239850] |
+| Relative residual on measured k-space ↓ | 0.18707402 | 0.17133611 | 0.17129982 | −0.00003629 [−0.00004508, −0.00002914] |
 
-On one validation slice, `up_projections.2` had the largest cumulative convolution time difference for model W4 (+1,553.5 ms over 120 calls). The two GEMM comparisons below used the same BF16 patch tensor for each pair of operators. Both exclude patch preparation and weight setup.
+**Magnitude normalized mean squared error (NMSE) was the primary endpoint.** W4 reduced the measured residual while increasing image NMSE in every pair. The NMSE interval was wider than the prespecified precision target. The study did not establish equivalence. No overlapping exam keys or source files were found. Patient-level independence could not be verified.
 
-| GEMM measurement at `up_projections.2` | BF16 `torch.mm` | Packed `_weight_int4pack_mm` |
-|---|---:|---:|
-| Patches from each of the 120 successive calls, cumulative GPU time averaged over two replays | 141.854 ms | 423.230 ms |
-| One fixed patch matrix from the first refine call, median of 60 measurements per operator | 1.361 ms/call | 3.521 ms/call |
+A post-hoc analysis found that FP reduced NMSE relative to ZF in 23 exams. SSIM also fell in 13 of those 23 exams. All 23 retained an NMSE at or below the ZF baseline under W4. This whole-slice comparison cannot establish lesion preservation. [Independent evaluation and post-hoc analysis](reports/UNet-GPTQ-model-experiment-report-261230-public.md)
 
-The fixed BF16 matrix had shape `[204800, 896]`. Its two GEMM outputs differed by a relative L2 of 3.98 × 10⁻⁵. Preparing that matrix took 11.072 ms once. In a separate full trajectory, patch preparation for the same layer averaged 10.275 ms per call. [Benchmark commands](benchmarks/README.md) · [Fixed-patch measurement code](benchmarks/real_patch_gemm.py)
+## Activation precision and integer execution
 
-## Earlier four-channel FP16 pilot · 23 November 2026
+An **A8 budget** counts how many of the 120 U-Net calls use 8-bit inputs at the 55 target layers. Mixed policies use A4 for the remaining calls. S0 uses layerwise absolute maxima throughout. S2 uses log-SNR bins with MSE-based scale selection during coarse sampling and layerwise absolute maxima during refinement.
 
-The pilot used adjacent slices 7 and 8 from one development fastMRI AXFLAIR volume. We synthesized single-coil k-space observations from the coil-combined complex images and applied a 4× undersampling mask. Both runs used the same knee-trained DiffuseRecon checkpoint, sampling seed 1, DC weight 0.5, 100 coarse steps and 20 refinement steps. With the phase check enabled, we applied a checkerboard phase to the images and shifted the mask and observed k-space to the corresponding coordinates.
+### Validation and policy selection
 
-| Mean over slices 7 and 8 | Phase check OFF | Phase check ON |
-|---|---:|---:|
-| Zero-filled magnitude NMSE ↓ | 0.03437 | 0.03437 |
-| Coarse magnitude NMSE ↓ | 0.52007 | 0.08417 |
-| Final magnitude NMSE ↓ | 0.29307 | 0.02374 |
-| Final magnitude PSNR ↑ | 16.32 dB | 27.25 dB |
-| Final relative L2 residual on measured k-space ↓ | 0.01615 | 0.00865 |
+Quality evaluation used 15 exams, one prespecified slice per exam for global scores, and 340 annotated regions of interest (ROIs) across 131 slices for local scores. A separate four-slice benchmark measured time and peak GPU allocation in isolated processes.
 
-Changing the input representation reduced final magnitude NMSE by 91.9% on this slice pair. This measures the FP model's sensitivity to the input convention. The training domains, coil models and training methods used in Score-MRI and SSDiffRecon differ from this pilot, so their published scores cannot be compared directly with these values. [Pilot measurements](reports/UNet-GPTQ-model-experiment-report-261123.md) · [DiffuseRecon](https://arxiv.org/html/2203.04292v2#S3) · [Score-MRI](https://arxiv.org/abs/2110.05243) · [SSDiffRecon](https://arxiv.org/abs/2306.16654)
+| Integer policy | A8 calls, coarse + refine | Criteria met | Mean s/slice | Peak allocated MiB |
+| --- | ---: | ---: | ---: | ---: |
+| S0 AllA8 | 100 + 20 | 5/6 | 8.6334 | 710.838 |
+| S2 AllA8 | 100 + 20 | 5/6 | 8.6534 | 710.838 |
+| S2 C0F12 | 0 + 12 | 1/6 | 9.4304 | 707.150 |
+| S2 Sigma8 | 2 + 10 | 1/6 | 9.4345 | 710.838 |
 
-### Pilot implementation and verification
+Selection required passing limits on global and ROI NMSE, global and ROI SSIM, the exam-average additional ROI failure rate, and peak allocated memory. An additional failure occurred when W4 met the ZF baseline for ROI NMSE and the integer policy exceeded it. S0 AllA8 exceeded the failure limit. S2 AllA8 had zero additional failures among 146 eligible ROIs but exceeded the global SSIM loss limit. The selection rule ranks candidates by runtime only after they pass all six limits. [Selection criteria and timing](reports/UNet-GPTQ-model-experiment-report-261229-public.md)
 
-| Component | Current implementation or recorded check |
-|---|---|
-| Reconstruction | The pilot represents two adjacent complex slices as four real U-Net input channels. The sampler uses the saved observations and mask and applies the same DC weight during coarse sampling and refinement. [FP pilot](src/unet_gptq/train/inspect_utils.py) · [Sampler](src/unet_gptq/diffusion/samplers.py) |
-| Weight quantization and paired inference | Conv2d GPTQ collects calibration statistics from input patches. The comparison runner loads the original FP weights and a saved W4 artifact into separate models and uses the same observations, mask and sampling seed for each condition. [Conv2d calibration](src/unet_gptq/quantization/conv_gptq.py) · [Artifact serialization](src/unet_gptq/quantization/gptq.py) · [Comparison runner](src/unet_gptq/train/run_exp.py) |
-| Metrics | Five metrics recomputed from three FP runs matched their saved CSV values across 12 slice-stage rows. All 36 data pipeline and metric tests passed on 23 November 2026, including the PyTorch test comparing three evaluation paths. [Metric definitions](docs/metric_definitions.md) · [Verification results](reports/UNet-GPTQ-model-experiment-report-261123.md#v2-지표-정의와-검증-결과) |
+### What changed between simulation and integer execution?
 
-### Pilot runner defaults
+On the same 15 validation exams, S2 AllA8 simulation rounded and dequantized activations before FP32 computation. The integer path used the same precision schedule and frozen scales. Mean complex relative L2 between their final outputs was **0.01308749**. Magnitude accounted for **49.14%** and phase for **50.86%** of the squared difference. These are equal-weight averages of per-exam shares.
 
-| CLI | Input | Model precision | Sampling seeds | Coarse / refine steps | DC weight |
-|---|---|---|---|---|---|
-| `inspect_utils` | HDF5 slice pair, generated mask | FP16 | `--seed 1` | 100 / 20 | `--dc-weight 0.5` |
-| `run_exp` | Two saved slices and a mask | FP32 by default, `--use_fp16` for FP16 | `--seeds 0 1 2` | 100 / 20 | `--dc_weight 0.5` |
+The mean reference-based SSIM difference (simulation minus integer) was +0.000008946, with a 95% interval of [−0.000074653, +0.000107739]. Magnitude SSIM is insensitive to phase, and signed differences can cancel across exams. [Magnitude and phase analysis](reports/UNet-GPTQ-model-experiment-report-261230-public.md)
 
-The Python function `run_pilot()` defaults to DC weight 1.0. Pass `dc_weight=0.5` when calling it directly to match the reported pilot. [Pilot arguments](src/unet_gptq/train/inspect_utils.py) · [Comparison runner arguments](src/unet_gptq/train/run_exp.py)
+### Weight storage and runtime
 
-## Brain checkpoint selection and reproduction
+In a separate BF16-activation benchmark, switching from W4 weights cached in BF16 to packed INT4 reduced mean peak allocation from **1,629.71 to 1,033.17 MiB** but increased mean runtime from **6.547 to 20.116 s/slice**. These measurements cover the full reconstruction after setup. PyTorch peak allocation excludes some GPU memory use. The BF16 and integer-activation benchmarks used different execution paths and should be interpreted separately. [Memory benchmark](reports/UNet-GPTQ-model-experiment-report-261218-public.md)
 
-The training cohort used exam-level splits (30 train, 33 validation, one development exam). The two-channel FP32 U-Net takes the real and imaginary components of one slice. For the reported experiment, both the FP baseline and the primary GPTQ calibration loaded the selected model weights. The same-step EMA supplied a separate FP/W4 pair. [Brain reconstruction guide](docs/brain-coarse-refine.md) · [Experiment settings and results](reports/UNet-GPTQ-model-experiment-report-261130.md)
+## Getting started
 
-Run the commands below in the training environment. Each candidate step preserves the full resumable `latest.pt` as `latest_step_XXXXXX.pt` in `paths.run_dir`. With `training.candidate_steps: null`, the trainer archives each validation step and the final step. The RunPod YAML in this checkout sets `train_steps: 10`. Set the intended training length before starting a new run. To keep specific steps, set a list such as `[20000, 50000, 100000]` before training. The EMA decay remains configurable under `training.ema_decay`.
+Use Python 3.10 or later in a virtual environment. From the repository root, install the test dependencies and run the synthetic data and metric checks.
 
 ```bash
-cd stratch/brain_ddpm_scratch_v1
-export BRAIN_DDPM_CONFIG="$PWD/configs/brain_ddpm_scratch_v1.runpod.yaml"
-bash scripts/brain_ddpm.sh select_fp --mode both
+python -m pip install -e ".[test]"
+python -m pytest -q tests/test_data_pipeline.py tests/test_metric_definitions.py
 ```
 
-The selector reloads each archived snapshot and prints both validation MSEs on one row per step. To evaluate only the current checkpoint, append `--checkpoint latest.pt`. To compare the model and EMA from the reported step, append `--checkpoint latest_step_100000.pt` in the environment containing that archive. To compare a subset, pass multiple archive filenames after `--checkpoint`. The printed `fp-comparison-*/` directory contains `comparison.json` and the lowest-MSE checkpoint of each kind (`model.pt`, `ema.pt`). Ties go to the earlier step. In `both` mode the FP decision stays pending.
+These checks use synthetic fixtures and run on CPU without MRI data or checkpoints. Reproducing the full experiments requires authorized data, a compatible training environment, matching checkpoints, and frozen calibration and replay inputs. Integer benchmarks also require compatible GPU kernels. Keep research data and generated artifacts outside version control.
 
-To compare the two finalists with M2, set `comparison` to the absolute directory printed by the selector. The example reads the setup row from the local experiment protocol. Both calls use the same validation record, slice, mask, reconstruction seed, NFE and DC settings. With `--score-reference`, the NPZ metadata includes magnitude/complex NMSE and measured k-space residual for the reconstruction and its zero-filled baseline. Set `reconstruction.start_timestep` in YAML or pass `--start-timestep T` to initialize DDIM by forward-noising the normalized zero-filled adjoint at step T. Choose T between NFE − 1 and the last training timestep. Omitting both settings uses the original Gaussian initialization.
+| Task | Code |
+| --- | --- |
+| Data handling and annotations | [fastMRI inputs](src/unet_gptq/datas/fastmri_dataset.py) · [fastMRI+ regions](src/unet_gptq/datas/fastmri_plus.py) |
+| Reconstruction | [Coarse and refine sampler](src/unet_gptq/diffusion/brain_coarse_refine.py) · [FP evaluation](src/unet_gptq/train/brain_fp.py) |
+| Quantization | [W4 calibration](src/unet_gptq/train/brain_w4.py) · [Activation quantization](src/unet_gptq/quantization/activation.py) |
+| Evaluation | [ROI metrics](src/unet_gptq/evaluation/roi_eval.py) · [Sensitivity](src/unet_gptq/evaluation/m4_sensitivity.py) · [Integer execution](src/unet_gptq/evaluation/m4s/integer_s2.py) |
 
-```bash
-comparison=/absolute/path/to/fp-comparison-XXXXXX
-setup_record=$(python -c 'import yaml; from pathlib import Path; print(yaml.safe_load(Path("../../configs/brain-coarse-refine.yaml").read_text())["setup_record"])')
-for kind in model ema; do
-  bash scripts/brain_ddpm.sh reconstruct --checkpoint "$comparison/$kind.pt" \
-    --split val --record-index "${setup_record:?Missing setup_record in the local protocol}" --slice-index 8 --start-timestep 249 --score-reference --out "$comparison/m2-$kind.npz"
-done
-bash scripts/brain_ddpm.sh select_fp --mode model --from-comparison "$comparison"
-```
+## Research roadmap
 
-Choose `--mode ema` to finalize the EMA winner. Either mode can also evaluate and finalize directly without `--from-comparison`. Finalization copies the evaluated bytes to `run_dir/selected_fp.pt` and records the step, weight kind, MSE, source snapshot hash and selected-file SHA-256 in `fp_selection.json`. An existing final selection is protected against replacement.
+The next question is whether matching the state after DC can preserve global and ROI quality over the full trajectory at a fixed precision budget.
 
-M2 FP reconstruction uses the verified selected file by default. For GPTQ calibration, load that file with `load_fp(selected_fp_path(run_dir), manifest, acs_width, device)`. Export calibrated layer results with `save_selected_w4(run_dir, results, output_dir, calibration=calibration)` from `brain_ddpm_scratch_v1.select_fp` with the project's `src` on `PYTHONPATH`. The existing exporter checks each calibrated source weight and writes the same FP file SHA-256 to the W4 manifest.
+| Planned stages | Research question |
+| --- | --- |
+| R1–R2 | How do activation quantization and integer implementation affect the same input before and after DC? |
+| R3–R5 | How do bias and gain correction, transition reconstruction, and a DC-aware objective compare? |
+| R6–R7 | Do gains persist over 120 calls at an acceptable runtime and memory cost, and do they generalize to new exams? |
 
-## Planned activation-precision and lesion evaluations
+Keep the existing weights and S2 scales fixed. Fit new correction parameters on separate calibration data. Reserve a new independent cohort for the final assessment of future methods.
 
-| Condition | Weights | Activation precision across 120 U-Net calls |
-|---|---|---|
-| B0 · Uniform A4 | Fixed W4 artifact | A4 at every targeted call |
-| B1 · Selected A8 | Same artifact | A8 at preselected calls, A4 elsewhere |
-| B2 · Random A8 control | Same artifact | A8 at randomly selected calls under the B1 budget, A4 elsewhere |
+## Public research reports
 
-Freeze the activation calibration and call lists before evaluation. Pair the observations, masks, noise arrays, timesteps and DC settings across conditions. B0–B2 quality, latency and peak GPU memory remain open measurements. Independent test and lesion ROI evaluation are also pending. For paired longitudinal cases with reference segmentations, the planned endpoint is lesion-volume change error in mL. [Follow-up experiment design (Korean)](reports/UNet-GPTQ-model-experiment-report-261130.md)
+The reports are written in Korean. They contain aggregate findings and experimental limitations.
 
-Third-party code, data and checkpoints are subject to their respective distribution terms. [DiffuseRecon implementation](https://github.com/cpeng93/DiffuseRecon) · [GPTQ](https://github.com/IST-DASLab/gptq) · [fastMRI](https://github.com/facebookresearch/fastMRI) · [fastMRI+](https://github.com/microsoft/fastmri-plus)
+- [2026-12-30 · Independent evaluation, SSIM, and complex error decomposition](reports/UNet-GPTQ-model-experiment-report-261230-public.md)
+- [2026-12-29 · Policy selection, GPU benchmarks, and SSIM attribution](reports/UNet-GPTQ-model-experiment-report-261229-public.md)
+- [2026-12-28 · Scale and bit-width comparison with integer kernels](reports/UNet-GPTQ-model-experiment-report-261228-public.md)
+- [2026-12-26 · Activation sensitivity and precision allocation](reports/UNet-GPTQ-model-experiment-report-261226-public.md)
+- [2026-12-18 · ROI evaluation, memory use, and activation profiling](reports/UNet-GPTQ-model-experiment-report-261218-public.md)
+
+## License and Attribution
+
+Copyright © 2026 Jiin Jeon. All rights reserved.
+
+The original source code, experimental implementations,
+and research reports in this repository are protected
+by copyright. No open-source license has been granted
+for these original contributions.
+
+For reuse beyond applicable legal exceptions and
+GitHub's Terms of Service, please contact the author.
+
+### Third-party software
+
+Third-party components remain subject to their
+respective licenses and copyright notices.
+
+- [DiffuseRecon](https://github.com/cpeng93/DiffuseRecon) — MIT
+- [GPTQ](https://github.com/IST-DASLab/gptq) — Apache-2.0
+- [fastMRI](https://github.com/facebookresearch/fastMRI) — MIT
+- [fastMRI+](https://github.com/microsoft/fastmri-plus) — MIT
+
+### Data and model checkpoints
+
+The fastMRI dataset is governed by the
+[NYU fastMRI Data Sharing Agreement](https://fastmri.med.nyu.edu/).
+
+Dataset access must be obtained through the official
+distribution channels.
+
+No rights to redistribute datasets, derived data files,
+or model checkpoints are granted by this repository.
+
+### Research disclaimer
+
+This project is intended for experimental research
+and has not been validated for clinical or diagnostic use.
